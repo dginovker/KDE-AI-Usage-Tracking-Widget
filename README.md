@@ -2,6 +2,41 @@
 
 Taskbar widget visual to help maximize your AI subscription usage :)
 
+### Account selectors
+
+Claude shows weekly usage and any model-specific weekly limits, without a 5-hour
+ring or usage row. Claude and Codex have independent account dropdowns above
+their rings. Choices
+come from `$XDG_CONFIG_HOME/ai-usage/accounts.json` (normally
+`~/.config/ai-usage/accounts.json`), which contains only email labels and the
+native login directories, never tokens:
+
+```json
+{
+  "claude": [{"email": "you@example.com", "home": "~/.config/ai-usage/accounts/claude-personal"}],
+  "codex": [{"email": "you@example.com", "home": "~/.config/ai-usage/accounts/codex-personal"}]
+}
+```
+
+Use separate native logins (`CLAUDE_CONFIG_DIR=... claude auth login --claudeai`
+and `CODEX_HOME=... codex -c 'cli_auth_credentials_store="file"' login`), or point
+at an existing native CLI directory. A provider omitted from this file keeps its
+native CLI lookup. Without a saved choice, the first listed account is selected;
+Plasma remembers the selection per widget. Every configured lookup verifies the
+signed-in email before reading quotas. A missing or mismatched login shows an
+error, not another account's readings or local transcript quota. If a directory
+is shared with a CLI, logging that CLI out or switching it to a different account
+makes that dropdown choice unavailable until its intended login is restored.
+
+The old ring clears immediately when switching; selectors stay usable during
+refreshes. A response for an outdated selection is discarded, then the latest
+selection is fetched. Quota caches, pacing history, lookup failures, and Codex reset
+observations are account-separated. Quotas are account-wide across computers;
+API-equivalent costs below remain local provider totals, not per-account costs.
+
+Tests: `python -m unittest discover -s tests`, plus the real Qt dropdown test:
+`dbus-run-session -- env QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software /usr/lib/qt6/bin/qmltestrunner -input tests/qml`.
+
 The title refreshes every five seconds with working/idle counts for main Pi,
 Claude Code, and Codex CLI agents attached to Konsole. Linux process ancestry
 excludes subagents, headless agents, orphaned processes, and non-Konsole sessions.

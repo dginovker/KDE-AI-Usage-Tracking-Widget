@@ -342,12 +342,19 @@ def rpc(process, payload, timeout=5):
     process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
     process.stdin.flush()
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline and select.select([process.stdout], [], [], deadline - time.monotonic())[0]:
-        line = process.stdout.readline()
-        if not line: break
+    if not hasattr(process, "rpc_buffer"): process.rpc_buffer = b""
+    # TextIO can buffer a reply behind a notification while select sees an empty OS pipe.
+    while time.monotonic() < deadline:
+        if b"\n" not in process.rpc_buffer:
+            if not select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]: break
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk: break
+            process.rpc_buffer += chunk
+            continue
+        line, process.rpc_buffer = process.rpc_buffer.split(b"\n", 1)
         try:
             response = json.loads(line)
-        except json.JSONDecodeError: continue
+        except (json.JSONDecodeError, UnicodeDecodeError): continue
         if response.get("id") == payload.get("id"):
             if response.get("error"): raise RuntimeError(json.dumps(response["error"]))
             result = response.get("result")
@@ -408,7 +415,7 @@ def banked(payload):
 def codex_windows(limits):
     values = limits.values() if isinstance(limits, dict) else limits or []
     return {str(minutes): item for item in values if isinstance(item, dict) and (minutes := round(number(item.get("windowDurationMins", item.get("window_minutes"))) or 0))}
-def codex_attempt(binary, deadline, known_credits):
+def codex_attempt(binary, deadline, known_credits, home=None, email=None):
     started, process, stage, result, issue = time.monotonic(), None, "start", None, None
     stderr = tempfile.TemporaryFile(mode="w+t")
     def call(payload, limit):
@@ -417,10 +424,16 @@ def codex_attempt(binary, deadline, known_credits):
         if (value := rpc(process, payload, min(limit, left))) is None: raise RuntimeError(f"empty {payload['method']} response")
         return value
     try:
-        process = subprocess.Popen([binary, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, bufsize=1)
+        process = subprocess.Popen([binary, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, bufsize=1,
+                                   env={**os.environ, "CODEX_HOME": str(home)} if home is not None else None)
         stage = "initialize"
         call({"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "kde_ai_usage", "title": "KDE AI Usage", "version": "1"}}}, 2)
         process.stdin.write('{"method":"initialized"}\n'); process.stdin.flush()
+        if email is not None:
+            stage = "account identity"
+            identity = call({"method": "account/read", "id": 4, "params": {"refreshToken": False}}, 3)
+            actual = dig(identity, "account", "email")
+            if actual != email: raise RuntimeError(f"expected {email}, signed in as {actual or 'no account'}")
         stage = "rate limits"
         result = call({"method": "account/rateLimits/read", "id": 2, "params": {"excludeResetCreditDetails": True}}, 6)
         # Banked expiry dates need a second, slower backend lookup, so they are refetched only when the banked count moves.
@@ -428,12 +441,16 @@ def codex_attempt(binary, deadline, known_credits):
         else: stage = "reset credits"; result = call({"method": "account/rateLimits/read", "id": 3}, 6)
     except (BrokenPipeError, OSError, subprocess.SubprocessError, RuntimeError, TimeoutError) as exc:
         issue = {"stage": stage, "timeout": isinstance(exc, TimeoutError), "message": str(exc)}
+        if stage == "account identity": issue["reason"] = str(exc)
     finally:
         if process and process.poll() is None:
             process.terminate()
             try: process.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
                 process.kill(); process.wait()
+        if process:
+            if process.stdin: process.stdin.close()
+            if process.stdout: process.stdout.close()
         stderr.flush(); stderr.seek(0)
         detail = " ".join(stderr.read().split()).replace(str(Path.home()), "~")
         detail = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", detail)
@@ -518,15 +535,16 @@ def track_codex_reset(account, weekly, observed_at, credits):
         event = state["events"][-1]
         end = moment(event["by"]).strftime("%H:%M") if moment(event["after"]).date() == moment(event["by"]).date() else short_time(event["by"])
         return f"Last reset: {short_time(event['after'])}–{end} ({event['cause']})"
-def codex_usage():
-    home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+def codex_usage(home=None, email=None):
+    home = home if home is not None else Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+    cache = CACHE / "accounts" / parse.quote(email, safe="") / "codex-usage.json" if email else CODEX_CACHE
     auth = load(home / "auth.json"); tokens = auth.get("tokens") if isinstance(auth.get("tokens"), dict) else {}
-    account, cached = tokens.get("account_id"), load(CODEX_CACHE)
+    account, cached = tokens.get("account_id"), load(cache)
     if cached.get("account") != account: cached = {"account": account}
     binary = os.environ.get("CODEX_BIN") or shutil.which("codex") or str(Path.home() / ".local/bin/codex")
     started, issues, windows, credits = time.monotonic(), [], None, None
     for attempt in range(2):
-        result, issue = codex_attempt(binary, min(started + 14, time.monotonic() + 7), cached.get("credits"))
+        result, issue = codex_attempt(binary, min(started + 14, time.monotonic() + 7), cached.get("credits"), home, email)
         if not issue:
             windows = codex_windows(result.get("rateLimits"))
             weekly = quota(windows.get("10080"), 10080)
@@ -540,7 +558,7 @@ def codex_usage():
     diagnostic = {"at": now().isoformat(), "ok": windows is not None, "attempts": len(issues) + (windows is not None), "elapsed_ms": round(elapsed * 1000)}
     if windows is not None:
         cached = {"account": account, "observed_at": time.time(), "source": "network", "windows": windows, "credits": credits, "last_attempt": diagnostic}
-        try: save(CODEX_CACHE, cached, 0o600)
+        try: save(cache, cached, 0o600)
         except OSError as exc: return codex_provider(windows, credits, error_text=notice("Codex", f"cache write failed ({exc.errno})"))
         data = codex_provider(windows, credits)
         try: data["observed_reset"] = track_codex_reset(account, data["weekly"], cached["observed_at"], credits)
@@ -549,19 +567,20 @@ def codex_usage():
         return data
     issue = issues[-1] if issues else {"stage": "lookup", "message": "budget exhausted", "stderr": "", "timeout": True}
     diagnostic.update(stage=issue["stage"], timeout=issue.get("timeout", False), reason=issue.get("reason", ""), message=issue.get("message", ""), stderr=issue.get("stderr", ""))
+    if email is not None: return blank_provider({"error": codex_error(issue, len(issues), elapsed)})
     observed = number(cached.get("observed_at")) or 0
     local_at, local_windows = codex_local_usage(home, observed) if observed else (0, None)
     known_reset = quota((cached.get("windows") or {}).get("10080"), 10080).get("reset")
     local_reset = quota((local_windows or {}).get("10080"), 10080).get("reset")
     if local_reset and local_reset == known_reset: cached.update(observed_at=local_at, source="session", windows=local_windows)
     cached["last_attempt"] = diagnostic
-    try: save(CODEX_CACHE, cached, 0o600)
+    try: save(cache, cached, 0o600)
     except OSError as exc: issue["stderr"] = (issue.get("stderr", "") + f"; cache write failed ({exc.errno})").strip("; ")
     error_text = codex_error(issue, len(issues), elapsed)
     return codex_provider(cached.get("windows"), cached.get("credits"), number(cached.get("observed_at")), error_text)
-def codex():
+def codex(home=None, email=None):
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        usage, resets = pool.submit(codex_usage), pool.submit(reset_info)
+        usage, resets = pool.submit(codex_usage, home, email), pool.submit(reset_info)
         data, resets = usage.result(), resets.result()
     credit = data.pop("_banked", "")
     if credit: resets["banked"] = credit
@@ -624,32 +643,41 @@ def claude_banked(payload):
         count += remaining
         if expiry: expiries.append(expiry.timestamp())
     return f"{count} | expires {short_time(min(expiries))}" if expiries else str(count)
-def claude():
-    home = claude_home()
+def claude(home=None, email=None):
+    home = home if home is not None else claude_home()
     try:
         token = claude_token(home)
         # Reset grants require Claude Code surface identification as well as the query flag.
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json", "anthropic-beta": "oauth-2025-04-20", "User-Agent": CLAUDE_UA}
-        try: payload = http(CLAUDE_API_URL + "/api/oauth/usage?cedar_ember=1", headers, timeout=5)
+        def lookup():
+            if email is not None:
+                profile = http(CLAUDE_API_URL + "/api/oauth/profile", headers, timeout=5)
+                actual = dig(profile, "account", "email")
+                if actual != email: raise RuntimeError(f"expected {email}, signed in as {actual or 'no account'}")
+            return http(CLAUDE_API_URL + "/api/oauth/usage?cedar_ember=1", headers, timeout=5)
+        try: payload = lookup()
         except error.HTTPError as exc:
             if exc.code != 401: raise
             headers["Authorization"] = f"Bearer {claude_token(home, token)}"
-            payload = http(CLAUDE_API_URL + "/api/oauth/usage?cedar_ember=1", headers, timeout=5)
+            payload = lookup()
     except RuntimeError as exc: return blank_provider({"error": notice("Claude", str(exc))})
     except NETWORK_ERRORS as exc: return blank_provider({"error": failure("Claude", exc)})
-    limits = {key: payload.get(key) for key in ("five_hour", "seven_day")}
-    data = {"available": any(isinstance(value, dict) for value in limits.values()), "current": quota(limits["five_hour"], 300), "weekly": quota(limits["seven_day"], 10080)}
-    problems = [f"{' and '.join(missing)} window missing"] if (missing := [label for key, label in (("five_hour", "5h"), ("seven_day", "weekly")) if not isinstance(limits[key], dict)]) else []
+    weekly = payload.get("seven_day")
+    data = {"available": isinstance(weekly, dict), "current": quota(), "weekly": quota(weekly, 10080)}
+    problems = [] if isinstance(weekly, dict) else ["weekly window missing"]
     try: scoped = claude_scoped(payload)
     except RuntimeError as exc: scoped, problems = [], problems + [str(exc)]
     try: data["banked"] = claude_banked(payload)
     except (RuntimeError, AttributeError) as exc: problems.append(str(exc))
-    if scoped: data["rows"] = [{"title": "5h", "data": data["current"]}, {"title": "Week", "data": data["weekly"]}] + scoped
+    if scoped: data["rows"] = [{"title": "Week", "data": data["weekly"]}] + scoped
     if problems: data["error"] = notice("Claude", "; ".join(problems))
-    account = load(Path.home() / ".claude.json").get("oauthAccount")
-    if isinstance(account, dict) and account.get("accountUuid"):
-        data["_account"] = account["accountUuid"]
-        if account.get("emailAddress"): data["account"] = account["emailAddress"]
+    if email is not None:
+        data.update(account=email, _account=email)
+    else:
+        account = load(Path.home() / ".claude.json").get("oauthAccount")
+        if isinstance(account, dict) and account.get("accountUuid"):
+            data["_account"] = account["accountUuid"]
+            if account.get("emailAddress"): data["account"] = account["emailAddress"]
     return data
 def conversion_ratio(items):
     ratios = []
@@ -665,16 +693,15 @@ def update_history(data, history):
         if name not in data: continue
         provider = data[name]
         account = provider.pop("_account", None)
-        items = history.get(name) if isinstance(history.get(name), list) else []
-        if account and history.get(f"{name}_account") != account:
-            items = []; history[name] = items; history[f"{name}_account"] = account
+        key = f"{name}:{account}" if account else name
+        items = history.get(key) if isinstance(history.get(key), list) else []
         values = {
             "current_used": number(provider["current"].get("used")), "current_reset": number(provider["current"].get("reset")),
             "weekly_used": number(provider["weekly"].get("used")), "weekly_reset": number(provider["weekly"].get("reset")),
         }
         if all(value is not None for value in values.values()) and (not items or values != items[-1]):
             items = (items + [values])[-300:]
-            history[name] = items
+            history[key] = items
         ratio, current, weekly = conversion_ratio(items), provider["current"], provider["weekly"]
         current_used, current_reset, weekly_used, weekly_reset = map(number, (current.get("used"), current.get("reset"), weekly.get("used"), weekly.get("reset")))
         if None in (ratio, current_used, current_reset, weekly_used, weekly_reset) or current_reset <= now().timestamp() or weekly_reset <= now().timestamp():
@@ -886,23 +913,26 @@ def log_lookups(data, selected):
     stamp = time.time()
     records = [json.loads(line) for line in LOOKUP_LOG.read_text().splitlines()] if LOOKUP_LOG.exists() else []
     records = [record for record in records if record["at"] >= stamp - 7 * 86400]
-    records += [{"at": round(stamp), "time": now().isoformat(timespec="seconds"), "provider": name, "available": bool(data[name].get("available")), "error": data[name].get("error", "")} for name in selected]
+    records += [{"at": round(stamp), "time": now().isoformat(timespec="seconds"), "provider": name, "account": data[name].get("account", ""), "available": bool(data[name].get("available")), "error": data[name].get("error", "")} for name in selected]
     tmp = LOOKUP_LOG.with_suffix(".tmp"); tmp.parent.mkdir(parents=True, exist_ok=True)
     tmp.write_text("".join(json.dumps(record) + "\n" for record in records)); tmp.replace(LOOKUP_LOG)
     recent = [record for record in records if record["at"] >= stamp - 86400]
-    return {name: (sum(1 for r in recent if r["provider"] == name and r["error"]), sum(1 for r in recent if r["provider"] == name)) for name in selected}
+    return {name: (sum(1 for r in recent if r["provider"] == name and r.get("account", "") == data[name].get("account", "") and r["error"]),
+                   sum(1 for r in recent if r["provider"] == name and r.get("account", "") == data[name].get("account", ""))) for name in selected}
 def error_history(data, selected, rates):
     stored = load(ERROR_CACHE); items, active = stored.get("items", []), stored.get("active", {})
     cutoff = time.time() - 86400
     items = [item for item in items if isinstance(item, list) and len(item) == 3 and number(item[2], True) >= cutoff] if isinstance(items, list) else []
     active = active if isinstance(active, dict) else {}
-    current = {name: data[name].get("error", "") for name in selected if name in data}
+    current = {(f"{name}:{data[name]['account']}" if data[name].get("account") else name): data[name].get("error", "") for name in selected if name in data}
     for name, text in current.items():
         if text and active.get(name) != error_signature(text): items.append([name, text, int(time.time())])
-    try: save(ERROR_CACHE, {"items": items[-20:], "active": {name: error_signature(text) for name, text in current.items() if text}})
+        if text: active[name] = error_signature(text)
+        else: active.pop(name, None)
+    try: save(ERROR_CACHE, {"items": items[-20:], "active": active})
     except OSError: pass
-    ongoing = [f"{text} ({rates[name][0]} of {rates[name][1]} lookups failed in 24h)" for name, text in current.items() if text]
-    previous = [text for name, text, at in items if name in selected and error_signature(text) != error_signature(current.get(name, ""))]
+    ongoing = [f"{data[name]['error']} ({rates[name][0]} of {rates[name][1]} lookups failed in 24h)" for name in selected if data[name].get("error")]
+    previous = [text for name, text, at in items if name in current and error_signature(text) != error_signature(current.get(name, ""))]
     history_slots = max(0, 3 - len(ongoing))
     return ((previous[-history_slots:] if history_slots else []) + ongoing)[-3:]
 def events_cache(provider): return CACHE / f"token-events-{provider}.jsonl.gz"
@@ -1034,9 +1064,36 @@ def selected_providers():
     value = next((arg.partition("=")[2] for arg in sys.argv if arg.startswith("--providers=")), "")
     selected = tuple(name for name in value.split(",") if name in PROVIDERS)
     return selected or PROVIDERS
+def account_provider(name, lookup):
+    path = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser() / "ai-usage/accounts.json"
+    requested = next((arg.partition("=")[2] for arg in sys.argv if arg.startswith(f"--{name}-account=")), "")
+    emails, email = [], requested
+    try:
+        config = json.loads(path.read_text()) if path.exists() else {}
+        if not isinstance(config, dict): raise ValueError(f"{path}: expected a provider-to-accounts object")
+        if name not in config:
+            if requested: raise ValueError(f"account {requested} is not configured in {path}")
+            return lookup()
+        entries = config[name]
+        if not isinstance(entries, list) or not entries: raise ValueError(f"{path}: {name} must be a nonempty account list")
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("email"), str) or not entry["email"] or not isinstance(entry.get("home"), str) or not entry["home"]:
+                raise ValueError(f"{path}: each {name} account needs email and home")
+            if entry["email"] in emails: raise ValueError(f"{path}: duplicate {name} account {entry['email']}")
+            emails.append(entry["email"])
+        email = requested or emails[0]
+        entry = next((entry for entry in entries if entry["email"] == email), None)
+        if entry is None: raise ValueError(f"account {email} is not configured in {path}")
+        home = Path(entry["home"]).expanduser()
+        if not home.is_absolute(): raise ValueError(f"{path}: account home must be absolute")
+        data = lookup(home=home, email=email)
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        data = blank_provider({"error": notice(name.capitalize(), str(exc))})
+    data.update(account=email, accounts=emails, _account=email)
+    return data
 def snapshot():
     history = load(HISTORY_CACHE)
-    jobs = {"claude": claude, "codex": codex, "kimi": kimi, "grok": grok, "agy": agy}
+    jobs = {"claude": lambda: account_provider("claude", claude), "codex": lambda: account_provider("codex", codex), "kimi": kimi, "grok": grok, "agy": agy}
     selected = selected_providers()
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
         futures = {name: pool.submit(jobs[name]) for name in selected}
@@ -1052,7 +1109,7 @@ def capture_claude():
     except json.JSONDecodeError: return 0
     model = (data.get("model") or {}).get("display_name") or (data.get("model") or {}).get("id") or "Claude"
     limits = data.get("rate_limits") or {}
-    print(f"{model} | 5h used {(limits.get('five_hour') or {}).get('used_percentage', '--')}% | 7d used {(limits.get('seven_day') or {}).get('used_percentage', '--')}%")
+    print(f"{model} | 7d used {(limits.get('seven_day') or {}).get('used_percentage', '--')}%")
     return 0
 if __name__ == "__main__":
     raise SystemExit(refresh_tokens() if "--refresh-tokens" in sys.argv else capture_claude() if "--capture-claude-statusline" in sys.argv else snapshot())

@@ -16,7 +16,7 @@ PlasmoidItem {
         : agentsError ? i18n("AI Usage - agent counts unavailable") : i18n("AI Usage")
     readonly property var providers: providerList(Plasmoid.configuration.showClaude, Plasmoid.configuration.showCodex, Plasmoid.configuration.showKimi, Plasmoid.configuration.showGrok, Plasmoid.configuration.showAgy)
     readonly property var apiWindows: ["24h", "7d", "30d", "lifetime"]
-    property string apiWindow: "30d"; property string activeSource: ""
+    property string apiWindow: "30d"; property string activeSource: ""; property string requestedAccounts: ""
     property var snapshot: ({}); property bool loading: false; property string lastError: ""; property string lastUpdated: ""
     property double refreshStarted: 0; property double clock: 0
     Plasmoid.title: root.usageTitle; Plasmoid.icon: "utilities-system-monitor"
@@ -79,7 +79,11 @@ PlasmoidItem {
                 rowSpacing: Kirigami.Units.largeSpacing; Layout.fillWidth: true
                 Repeater {
                     model: root.providers
-                    ProviderPanel { title: root.providerLabel(modelData); provider: root.provider(modelData) }
+                    ProviderPanel {
+                        title: root.providerLabel(modelData); provider: root.provider(modelData)
+                        selectedAccount: root.accountName(modelData) || provider.account || ""
+                        onAccountSelected: function(email) { root.selectAccount(modelData, email); }
+                    }
                 }
                 RowLayout {
                     Layout.columnSpan: root.providers.length; Layout.fillWidth: true
@@ -158,9 +162,16 @@ PlasmoidItem {
         onNewData: function(sourceName, data) {
             if (sourceName !== root.activeSource) return;
             disconnectSource(sourceName); root.activeSource = ""; root.loading = false;
+            if (root.requestedAccounts !== root.selectionKey()) { root.refreshData(); return; }
             const output = data.stdout || data["stdout"] || "";
             if (!output) { root.lastError = i18n("Usage helper returned no data."); return; }
-            try { root.snapshot = JSON.parse(output); root.lastError = ""; root.lastUpdated = Qt.formatTime(new Date(), "HH:mm:ss"); }
+            try {
+                root.snapshot = JSON.parse(output); root.lastError = ""; root.lastUpdated = Qt.formatTime(new Date(), "HH:mm:ss");
+                if (!root.accountName("claude") && (root.provider("claude").accounts || []).length)
+                    Plasmoid.configuration.claudeAccount = root.provider("claude").account;
+                if (!root.accountName("codex") && (root.provider("codex").accounts || []).length)
+                    Plasmoid.configuration.codexAccount = root.provider("codex").account;
+            }
             catch (error) { root.lastError = i18n("Could not parse usage helper output."); }
         }
     }
@@ -193,9 +204,28 @@ PlasmoidItem {
     function quote(value) { return "'" + value.replace(/'/g, "'\\''") + "'"; }
     function refreshData() {
         if (loading) return;
-        activeSource = "python3 " + quote(helperPath) + " --providers=" + quote(providers.join(",")) + " --stamp " + Date.now();
+        requestedAccounts = selectionKey();
+        activeSource = "python3 " + quote(helperPath) + " --providers=" + quote(providers.join(","))
+            + " --claude-account=" + quote(accountName("claude")) + " --codex-account=" + quote(accountName("codex"))
+            + " --stamp " + Date.now();
         refreshStarted = clock = Date.now();
         loading = true; executable.connectSource(activeSource);
+    }
+    function accountName(name) {
+        return name === "claude" ? Plasmoid.configuration.claudeAccount
+            : name === "codex" ? Plasmoid.configuration.codexAccount : "";
+    }
+    function selectionKey() { return JSON.stringify([accountName("claude"), accountName("codex")]); }
+    function selectAccount(name, email) {
+        if (email === accountName(name)) return;
+        if (name === "claude") Plasmoid.configuration.claudeAccount = email;
+        else if (name === "codex") Plasmoid.configuration.codexAccount = email;
+        else return;
+        const updated = Object.assign({}, snapshot);
+        updated[name] = {account: email, accounts: provider(name).accounts};
+        updated.errors = [];
+        snapshot = updated;
+        refreshData();
     }
     function stopwatch(ms) {
         const seconds = Math.floor(ms / 1000);

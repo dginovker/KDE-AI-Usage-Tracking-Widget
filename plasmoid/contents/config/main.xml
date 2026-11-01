@@ -2,6 +2,8 @@
 <kcfg xmlns="http://www.kde.org/standards/kcfg/1.0">
   <kcfgfile name=""/>
   <group name="General">
+    <entry name="claudeAccount" type="String"><default></default></entry>
+    <entry name="codexAccount" type="String"><default></default></entry>
     <entry name="showClaude" type="Bool"><default>true</default></entry>
     <entry name="showCodex" type="Bool"><default>true</default></entry>
     <entry name="showKimi" type="Bool"><default>true</default></entry>

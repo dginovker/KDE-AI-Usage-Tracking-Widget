@@ -6,6 +6,8 @@ ColumnLayout {
     id: root
     property string title: ""
     property var provider: ({})
+    property string selectedAccount: ""
+    signal accountSelected(string email)
     readonly property var resets: provider.global_resets || ({})
     spacing: Kirigami.Units.smallSpacing
     Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop
@@ -14,6 +16,15 @@ ColumnLayout {
     property QtObject resetIndicator: ResetIndicator { resets: root.resets }
     PlasmaComponents3.Label {
         text: root.title; font.bold: true; horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true
+    }
+    PlasmaComponents3.ComboBox {
+        objectName: "accountSelector"
+        visible: (root.provider.accounts || []).length > 0
+        model: root.provider.accounts || []
+        currentIndex: model.indexOf(root.selectedAccount)
+        onActivated: function(index) { root.accountSelected(model[index]); }
+        Accessible.name: i18n("%1 account", root.title)
+        Layout.fillWidth: true; Layout.minimumWidth: 0
     }
     RingGauge {
         Layout.alignment: Qt.AlignHCenter
@@ -80,7 +91,8 @@ ColumnLayout {
         visible: Boolean(root.provider.account || root.resets.next || root.resets.banked || root.resets.error)
         spacing: Kirigami.Units.smallSpacing; Layout.fillWidth: true; Layout.topMargin: Kirigami.Units.largeSpacing
         PlasmaComponents3.Label {
-            visible: Boolean(root.provider.account); text: i18n("Account: %1", root.provider.account || "")
+            visible: Boolean(root.provider.account) && !(root.provider.accounts || []).length
+            text: i18n("Account: %1", root.provider.account || "")
             opacity: 0.72; wrapMode: Text.WordWrap; Layout.fillWidth: true
         }
         Repeater {
