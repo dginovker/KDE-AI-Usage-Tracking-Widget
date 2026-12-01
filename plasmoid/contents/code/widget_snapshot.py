@@ -21,9 +21,10 @@ CLAUDE_PRICES = {
     **dict.fromkeys(("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5"), (5.0, 6.25, 10.0, 0.5, 25.0)),
     "claude-opus-4-1": (15.0, 18.75, 30.0, 1.5, 75.0), "claude-opus-4": (15.0, 18.75, 30.0, 1.5, 75.0),
     "claude-fable-5": (10.0, 12.5, 20.0, 1.0, 50.0), "claude-fable-5-1": (10.0, 12.5, 20.0, 0.25, 50.0),
-    "claude-sonnet-5": (2.0, 2.5, 4.0, 0.2, 10.0),
+    "claude-sonnet-5": (2.0, 2.5, 4.0, 0.2, 10.0), "claude-sonnet-5-5": (2.0, 2.5, 4.0, 0.1, 10.0),
     "claude-sonnet-4-6": (3.0, 3.75, 6.0, 0.3, 15.0),
     "claude-haiku-4-5-20251001": (1.0, 1.25, 2.0, 0.1, 5.0),
+    "claude-haiku-5-5": (0.1, 0.125, 0.2, 0.01, 0.5), "claude-haiku-5-5 (>100k)": (0.5, 0.625, 1.0, 0.05, 2.5),
     "claude-ocx-native--gpt-5.6-sol": (5.0, 5.0, 5.0, 0.5, 30.0),
 }
 KIMI_PRICES = {"kimi-code/kimi-for-coding": (0.95, 0.19, 4.0), "kimi-k2.7-code": (0.95, 0.19, 4.0), "kimi-k2.7-code-highspeed": (1.9, 0.38, 8.0)}
@@ -550,7 +551,9 @@ def codex_usage(home=None, email=None):
             weekly = quota(windows.get("10080"), 10080)
             if weekly.get("used") is not None and weekly.get("reset") and weekly["reset"] > time.time():
                 credits = result.get("rateLimitResetCredits"); break
-            issue = {"stage": "rate limits", "reason": "weekly window missing" if windows else "usage data missing", "message": "", "stderr": "", "timeout": False, "elapsed_ms": 0}
+            plan = dig(result, "rateLimits", "planType")
+            reason = ("weekly window missing" if windows else "usage data missing") + (f" ({plan} plan)" if plan else "")
+            issue = {"stage": "rate limits", "reason": reason, "message": "", "stderr": "", "timeout": False, "elapsed_ms": 0}
             windows = None
         issues.append(issue)
         if attempt or not (issue.get("timeout") or issue.get("reason")): break
@@ -599,7 +602,12 @@ def claude_token(home, failed_token=None):
         if token and token != failed_token and expires and expires - time.time() * 1000 > 300000: return token
         refresh_token, scopes = credentials.get("refreshToken"), credentials.get("scopes")
         if not refresh_token: raise RuntimeError("OAuth refresh token missing")
+        refresh_expires = number(credentials.get("refreshTokenExpiresAt"))
+        if refresh_expires and refresh_expires <= time.time() * 1000: raise RuntimeError(f"sign in required: refresh token expired {short_time(refresh_expires)}")
         if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes): raise RuntimeError("OAuth scopes missing")
+        # Refreshing rotates the token server-side; if the new one cannot be saved (e.g. disk full) the login is lost.
+        try: save(path, stored, 0o600)
+        except OSError as exc: raise RuntimeError(f"credentials not writable, refresh skipped to keep login: {exc}") from exc
         body = json.dumps({"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": CLAUDE_CLIENT_ID, "scope": " ".join(scopes)}).encode()
         try: payload = http(CLAUDE_TOKEN_URL, {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": CLAUDE_UA}, body, 30)
         except NETWORK_ERRORS as exc: raise RuntimeError("token refresh " + failure_reason(exc)) from exc
@@ -662,14 +670,16 @@ def claude(home=None, email=None):
             payload = lookup()
     except RuntimeError as exc: return blank_provider({"error": notice("Claude", str(exc))})
     except NETWORK_ERRORS as exc: return blank_provider({"error": failure("Claude", exc)})
-    weekly = payload.get("seven_day")
-    data = {"available": isinstance(weekly, dict), "current": quota(), "weekly": quota(weekly, 10080)}
+    current, weekly = quota(payload.get("five_hour"), 300), payload.get("seven_day")
+    has_current = current["used"] is not None
+    data = {"available": has_current or isinstance(weekly, dict), "current": current, "weekly": quota(weekly, 10080)}
     problems = [] if isinstance(weekly, dict) else ["weekly window missing"]
     try: scoped = claude_scoped(payload)
     except RuntimeError as exc: scoped, problems = [], problems + [str(exc)]
     try: data["banked"] = claude_banked(payload)
     except (RuntimeError, AttributeError) as exc: problems.append(str(exc))
-    if scoped: data["rows"] = [{"title": "Week", "data": data["weekly"]}] + scoped
+    if scoped:
+        data["rows"] = ([{"title": "5h", "data": current}] if has_current else []) + [{"title": "Week", "data": data["weekly"]}] + scoped
     if problems: data["error"] = notice("Claude", "; ".join(problems))
     if email is not None:
         data.update(account=email, _account=email)
@@ -755,6 +765,9 @@ def codex_events(path, model):
         delta, previous = current - previous, current
         stamp = event_at(item)
         if stamp is not None: yield [None, stamp, model, {"input": delta["input_tokens"], "cached": delta["cached_input_tokens"], "output": delta["output_tokens"], "tokens": delta["total_tokens"]}]
+def claude_model(model, values):
+    # Haiku 5.5 bills the whole request at 5x once its prompt exceeds 100K tokens; window totals cannot recover that later.
+    return model + " (>100k)" if model == "claude-haiku-5-5" and values["tokens"] - values["output"] > 100000 else model
 def claude_sources():
     root = Path(os.environ.get("CLAUDE_HOME", "~/.claude")).expanduser() / "projects"
     return [(path, None) for path in (root.rglob("*.jsonl") if root.exists() else [])]
@@ -770,7 +783,7 @@ def claude_events(path, _):
         values["tokens"] = sum(values.values())
         stamp = event_at(item)
         # Resumed sessions and subagent copies replay the same message into several files; the id keeps one count.
-        if stamp is not None: yield [message.get("id") or item.get("requestId") or item.get("uuid") or f"{path}:{item.get('timestamp')}", stamp, message.get("model") or "unknown", values]
+        if stamp is not None: yield [message.get("id") or item.get("requestId") or item.get("uuid") or f"{path}:{item.get('timestamp')}", stamp, claude_model(message.get("model") or "unknown", values), values]
 def kimi_sources():
     root = kimi_home() / "sessions"
     return [(path, None) for path in (root.rglob("wire.jsonl") if root.exists() else [])]
@@ -885,7 +898,7 @@ def pi_events(path, provider):
             if provider in ("codex", "agy"): values["input"] += values["cached"]
         # Forks copy entry IDs and timestamps; response IDs also match imported native Claude messages.
         event_id = record.get("responseId") or f"pi:{item['id']}:{record['timestamp']}"
-        yield [event_id, stamp, record["model"], values]
+        yield [event_id, stamp, claude_model(record["model"], values) if "write1h" in values else record["model"], values]
 def model_cost(provider, model, values):
     if values.get("reported_tokens") == values["tokens"]: return values["cost"]
     if provider == "grok": return number(values.get("cost")) if "cost" in values else None

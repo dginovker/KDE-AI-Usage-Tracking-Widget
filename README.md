@@ -4,10 +4,9 @@ Taskbar widget visual to help maximize your AI subscription usage :)
 
 ### Account selectors
 
-Claude shows weekly usage and any model-specific weekly limits, without a 5-hour
-ring or usage row. Claude and Codex have independent account dropdowns above
-their rings. Choices
-come from `$XDG_CONFIG_HOME/ai-usage/accounts.json` (normally
+Claude shows weekly and model-specific usage, plus a 5-hour bar and inner ring
+when the selected account reports a 5-hour limit. Claude and Codex have
+independent account dropdowns above their rings. Choices come from `$XDG_CONFIG_HOME/ai-usage/accounts.json` (normally
 `~/.config/ai-usage/accounts.json`), which contains only email labels and the
 native login directories, never tokens:
 
@@ -38,7 +37,8 @@ Tests: `python -m unittest discover -s tests`, plus the real Qt dropdown test:
 `dbus-run-session -- env QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software /usr/lib/qt6/bin/qmltestrunner -input tests/qml`.
 
 The title refreshes every five seconds with working/idle counts for main Pi,
-Claude Code, and Codex CLI agents attached to Konsole. Linux process ancestry
+Claude Code, and Codex CLI agents attached to Konsole, plus verified VPS main Pi
+agents when enabled. Linux process ancestry
 excludes subagents, headless agents, orphaned processes, and non-Konsole sessions.
 Waiting for user input or permission counts as idle. A process missing live state is
 excluded from the working/idle counts and reported in the bottom-right error area;
@@ -46,8 +46,28 @@ other agents still count without warning labels in the title. A failed lookup al
 reports there and shows “agent counts unavailable” in the title rather than
 invented or stale totals.
 
-Pi counts use the existing local Pi Dashboard at `http://127.0.0.1:8040/api/sessions`,
+Local Pi activity uses the existing Pi Dashboard at `http://127.0.0.1:8040/api/sessions`,
 not Intercom membership: a messaging disconnect must not erase a running agent.
+When that endpoint forwards a VPS dashboard, configure the exact laptop origin in
+`~/.config/ai-usage/agents.json` (or `$XDG_CONFIG_HOME/ai-usage/agents.json`):
+
+```json
+{"dashboard_origin":"<registered laptop-origin ID>","include_vps":true}
+```
+
+Relayed Pi rows are joined to local native `all-model/members` session-control
+identities, validating local process ancestry and rejecting metadata older than
+its process birth. VPS PIDs are never inspected in local `/proc`. The default
+without this file remains a local dashboard and no remote source.
+
+VPS counts use Communication Manager’s existing read-only session D-Bus
+`GetState`, with no autostart, new SSH transport, or task execution. Only its
+verified, live, interactive VPS rows count; IDs are machine-scoped, workers are
+not counted independently, and an idle parent with an active worker is working.
+An unavailable host is reported in the error area while the other host’s verified
+counts remain usable; unknown states are not silently called idle. `source_counts`
+reports the per-host breakdown (an unavailable local source is `null`, not zero).
+This changes agent counts, not account quotas, API costs or token-log imports.
 Streaming and compaction count as working; user-question tools count as idle.
 Dashboard failures or missing live state remain explicit errors. Claude Code uses
 its native `sessions/<pid>.json` presence files (including busy, idle, and waiting

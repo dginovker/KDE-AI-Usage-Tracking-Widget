@@ -7,8 +7,10 @@ ColumnLayout {
     property string title: ""
     property var provider: ({})
     property string selectedAccount: ""
+    property string piAccount: ""
     signal accountSelected(string email)
     readonly property var resets: provider.global_resets || ({})
+    readonly property bool quotaUnavailable: provider.available === false && used("weekly") < 0 && used("current") < 0
     spacing: Kirigami.Units.smallSpacing
     Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop
     function quota(name) { return provider[name] || {}; }
@@ -26,7 +28,22 @@ ColumnLayout {
         Accessible.name: i18n("%1 account", root.title)
         Layout.fillWidth: true; Layout.minimumWidth: 0
     }
+    PlasmaComponents3.Label {
+        objectName: "piAccount"
+        visible: root.piAccount.length > 0
+        text: i18n("Pi uses: %1", root.piAccount)
+        color: root.piAccount === root.selectedAccount ? Kirigami.Theme.textColor : "#fdbc4b"
+        opacity: 0.72; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideMiddle; Layout.fillWidth: true
+    }
+    PlasmaComponents3.Label {
+        objectName: "quotaError"
+        visible: root.quotaUnavailable
+        text: root.provider.error || i18n("No quota data returned.")
+        color: "#fdbc4b"; wrapMode: Text.WordWrap; Layout.fillWidth: true
+    }
     RingGauge {
+        objectName: "quotaGauge"
+        visible: !root.quotaUnavailable
         Layout.alignment: Qt.AlignHCenter
         Layout.preferredWidth: Kirigami.Units.iconSizes.huge; Layout.preferredHeight: Layout.preferredWidth
         percent: root.used("weekly"); innerPercent: root.used("current")
@@ -35,11 +52,12 @@ ColumnLayout {
         accentColor: root.quota("weekly").color || ""; innerAccentColor: root.quota("current").color || ""
     }
     PlasmaComponents3.Label {
+        visible: !root.quotaUnavailable
         text: root.quota("weekly").reset_label || "--"; opacity: 0.72
         horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true
     }
     Repeater {
-        model: provider.rows || (root.used("current") < 0 ? [{"key": "weekly", "title": i18n("Week")}] : [{"key": "current", "title": i18n("5h")}, {"key": "weekly", "title": i18n("Week")}])
+        model: root.quotaUnavailable ? [] : provider.rows || (root.used("current") < 0 ? [{"key": "weekly", "title": i18n("Week")}] : [{"key": "current", "title": i18n("5h")}, {"key": "weekly", "title": i18n("Week")}])
         ColumnLayout {
             readonly property var quotaData: modelData.data || root.quota(modelData.key)
             readonly property real used: typeof quotaData.used === "number" ? quotaData.used : -1

@@ -12,6 +12,7 @@ PlasmoidItem {
     readonly property string helperPath: decodeURIComponent(Qt.resolvedUrl("../code/widget_snapshot.py").toString().replace("file://", ""))
     readonly property string agentsHelperPath: decodeURIComponent(Qt.resolvedUrl("../code/widget_agents.py").toString().replace("file://", ""))
     property var agents: null; property string agentsError: ""; property string agentsSource: ""
+    property string piAccount: ""; property string piError: ""; property string piSource: ""
     readonly property string usageTitle: agents ? i18n("AI Usage - %1 agents working - %2 agents idle", agents.working, agents.idle)
         : agentsError ? i18n("AI Usage - agent counts unavailable") : i18n("AI Usage")
     readonly property var providers: providerList(Plasmoid.configuration.showClaude, Plasmoid.configuration.showCodex, Plasmoid.configuration.showKimi, Plasmoid.configuration.showGrok, Plasmoid.configuration.showAgy)
@@ -82,6 +83,7 @@ PlasmoidItem {
                     ProviderPanel {
                         title: root.providerLabel(modelData); provider: root.provider(modelData)
                         selectedAccount: root.accountName(modelData) || provider.account || ""
+                        piAccount: modelData === "claude" ? root.piAccount : ""
                         onAccountSelected: function(email) { root.selectAccount(modelData, email); }
                     }
                 }
@@ -145,11 +147,6 @@ PlasmoidItem {
                     }
                 }
             }
-            PlasmaComponents3.Label {
-                visible: root.provider("claude").available === false
-                text: root.provider("claude").error || i18n("Claude usage unavailable: no quota data returned.")
-                opacity: 0.7; wrapMode: Text.WordWrap; Layout.fillWidth: true
-            }
             Item { Layout.fillHeight: true }
             PlasmaComponents3.Label {
                 visible: text.length > 0; text: root.errors(); color: "#fdbc4b"
@@ -195,6 +192,15 @@ PlasmoidItem {
     Timer { interval: 5000; running: true; repeat: true; onTriggered: root.refreshAgents() }
     Timer { interval: root.refreshMs; running: true; repeat: true; onTriggered: root.refreshData() }
     Timer { interval: 1000; running: root.loading; repeat: true; onTriggered: root.clock = Date.now() }
+    P5Support.DataSource {
+        id: piExecutable; engine: "executable"
+        onNewData: function(sourceName, data) {
+            if (sourceName !== root.piSource) return;
+            disconnectSource(sourceName); root.piSource = "";
+            try { root.piAccount = JSON.parse(data.stdout || "").active; root.piError = ""; }
+            catch (error) { root.piError = i18n("Pi account: %1", (data.stderr || "").trim() || String(error)); }
+        }
+    }
     Component.onCompleted: { refreshData(); refreshAgents(); }
     function refreshAgents() {
         if (agentsSource) return;
@@ -202,8 +208,14 @@ PlasmoidItem {
         agentsExecutable.connectSource(agentsSource);
     }
     function quote(value) { return "'" + value.replace(/'/g, "'\\''") + "'"; }
+    // A newer request supersedes an older one; the helper swaps credentials under Pi's auth lock.
+    function runPiAccount(args) {
+        piSource = "\"$HOME/.local/bin/pi-anthropic-account\" " + args + " # " + Date.now();
+        piExecutable.connectSource(piSource);
+    }
     function refreshData() {
         if (loading) return;
+        if (Plasmoid.configuration.showClaude !== false && !piSource) runPiAccount("status");
         requestedAccounts = selectionKey();
         activeSource = "python3 " + quote(helperPath) + " --providers=" + quote(providers.join(","))
             + " --claude-account=" + quote(accountName("claude")) + " --codex-account=" + quote(accountName("codex"))
@@ -217,6 +229,7 @@ PlasmoidItem {
     }
     function selectionKey() { return JSON.stringify([accountName("claude"), accountName("codex")]); }
     function selectAccount(name, email) {
+        if (name === "claude" && email !== piAccount) runPiAccount("use " + quote(email));
         if (email === accountName(name)) return;
         if (name === "claude") Plasmoid.configuration.claudeAccount = email;
         else if (name === "codex") Plasmoid.configuration.codexAccount = email;
@@ -243,6 +256,7 @@ PlasmoidItem {
             if (issue) values.push(issue);
         }
         if (agentsError) values.push(agentsError);
+        if (piError) values.push(piError);
         return values.slice(-3).join("\n");
     }
     function providerList(claude, codex, kimi, grok, agy) {

@@ -29,33 +29,30 @@ class ClaudeBankedTests(unittest.TestCase):
         for grant in ({'resets_left': -1}, {'resets_left': '1'}, {'resets_left': 1, 'ends_at': 'bad'}):
             with self.assertRaises(RuntimeError): self.balance([grant])
 
-    def test_weekly_only_usage_ignores_legacy_five_hour_data(self):
-        for legacy in ({}, {'five_hour': {'utilization': 99}}):
-            payload = {'seven_day': {'utilization': 42}, 'limits': [], **legacy}
-            with self.subTest(legacy=legacy), patch.object(snapshot, 'claude_token', return_value='test-token'), patch.object(snapshot, 'http', return_value=payload), patch.object(snapshot, 'load', return_value={}):
+    def test_scoped_rows_include_five_hour_only_when_reported(self):
+        reset = '2026-09-28T03:00:00+00:00'
+        for five_hour, expected in ((None, None), ({'utilization': 0, 'resets_at': reset}, 0),
+                                    ({'utilization': 100, 'resets_at': reset}, 100)):
+            payload = {'five_hour': five_hour, 'seven_day': {'utilization': 42}, 'limits': [
+                {'kind': 'weekly_scoped', 'scope': {'model': {'display_name': 'Fable'}}, 'percent': 12}
+            ]}
+            with self.subTest(five_hour=five_hour), patch.object(snapshot, 'claude_token', return_value='test-token'), patch.object(snapshot, 'http', return_value=payload), patch.object(snapshot, 'load', return_value={}):
                 data = snapshot.claude()
-            self.assertTrue(data['available'])
-            self.assertEqual(data['weekly']['used'], 42)
-            self.assertIsNone(data['current']['used'])
-            self.assertNotIn('error', data)
+                self.assertTrue(data['available'])
+                self.assertNotIn('error', data)
+                self.assertEqual(data['current']['used'], expected)
+                self.assertEqual([row['title'] for row in data['rows']], ([] if expected is None else ['5h']) + ['Week', 'Fable'])
+                if expected is not None:
+                    self.assertEqual(data['rows'][0]['data']['reset'], dt.datetime.fromisoformat(reset).timestamp())
 
-    def test_scoped_limits_keep_weekly_rows_only(self):
-        payload = {'seven_day': {'utilization': 42}, 'limits': [
-            {'kind': 'weekly_scoped', 'scope': {'model': {'display_name': 'Fable'}}, 'percent': 12}
-        ]}
-        with patch.object(snapshot, 'claude_token', return_value='test-token'), patch.object(snapshot, 'http', return_value=payload), patch.object(snapshot, 'load', return_value={}):
-            data = snapshot.claude()
-        self.assertEqual([row['title'] for row in data['rows']], ['Week', 'Fable'])
-        self.assertIsNone(data['current']['used'])
-        self.assertNotIn('error', data)
-
-    def test_legacy_five_hour_cannot_make_missing_weekly_available(self):
+    def test_five_hour_stays_available_when_weekly_is_missing(self):
         payload = {'five_hour': {'utilization': 99}, 'limits': []}
         with patch.object(snapshot, 'claude_token', return_value='test-token'), patch.object(snapshot, 'http', return_value=payload), patch.object(snapshot, 'load', return_value={}):
             data = snapshot.claude()
-        self.assertFalse(data['available'])
+        self.assertTrue(data['available'])
         self.assertIn('weekly window missing', data['error'])
-        self.assertIsNone(data['current']['used'])
+        self.assertEqual(data['current']['used'], 99)
+        self.assertIsNone(data['weekly']['used'])
 
     def test_statusline_has_weekly_usage_only(self):
         payload = {'model': {'display_name': 'Claude'}, 'rate_limits': {

@@ -18,6 +18,9 @@ spec.loader.exec_module(agents)
 
 class AgentCountsTests(unittest.TestCase):
     def setUp(self):
+        sources = patch.object(agents, "agent_sources", return_value={"dashboard_origin": None, "include_vps": False})
+        sources.start()
+        self.addCleanup(sources.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.proc = Path(self.directory.name)
@@ -73,6 +76,10 @@ class AgentCountsTests(unittest.TestCase):
         self.process(40, 1, "tmux: server", tty=0)
         self.process(41, 40, "pi")
         self.assertFalse(agents.konsole_agent(41, self.proc))
+
+    def test_other_users_processes_are_not_local_agents(self):
+        with patch.object(agents.os, 'getuid', return_value=os.getuid() + 1):
+            self.assertFalse(agents.konsole_agent(30, self.proc))
 
     def test_repeated_roster_entries_count_once(self):
         self.assertEqual(agents.count_agents([self.session(), self.session()], self.proc), {"working": 1, "idle": 0})
@@ -279,6 +286,67 @@ class AgentCountsTests(unittest.TestCase):
                 thread.join(timeout=5)
         self.assertFalse(thread.is_alive())
         self.assertEqual(requests, [('GET', '/api/sessions', 'gzip')] * 2)
+
+
+    def remote_state(self, rows, error=None):
+        result = __import__('subprocess').CompletedProcess([], 0, json.dumps({'data': [json.dumps({'agents': rows, 'remote_inventory_error': error})]}), '')
+        return patch.object(agents.subprocess, 'run', return_value=result)
+
+    def remote_row(self, identity='main', state='working'):
+        return {'id': 'vps:' + identity, 'session_id': identity, 'machine': 'vps', 'state': state,
+                'provenance': {'provider': 'pi', 'kind': 'interactive', 'live': True,
+                               'identity_verified': True, 'tab_verified': True}}
+
+    def test_relayed_local_identity_is_not_a_remote_pid_collision(self):
+        rows = [{**self.session(status='streaming'), 'dataUnavailable': False},
+                {**self.session(status='idle'), 'originDeviceId': 'laptop', 'dataUnavailable': False}]
+        with patch.object(agents, 'agent_sources', return_value={'dashboard_origin': 'laptop', 'include_vps': False}), patch.object(agents, 'local_pi_identities', return_value={'main': 30}):
+            self.assertEqual(self.dashboard_snapshot({'success': True, 'data': rows}), {'working': 0, 'idle': 1})
+
+    def test_local_identity_metadata_rejects_reused_pids_and_ambiguous_sessions(self):
+        directory = self.proc / 'agent/all-model/members';directory.mkdir(parents=True)
+        record = directory / 'one.json';record.write_text(json.dumps({'pid': 30, 'session': 'main'}))
+        with patch.dict(os.environ, {'PI_CODING_AGENT_DIR': str(self.proc / 'agent')}):
+            self.assertEqual(agents.local_pi_identities(self.proc), {'main': 30})
+            os.utime(record, (0, 0));self.assertEqual(agents.local_pi_identities(self.proc), {})
+            record.write_text(json.dumps({'pid': 30, 'session': 'main'}))
+            (directory / 'two.json').write_text(json.dumps({'pid': 30, 'session': 'different'}))
+            with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+                agents.local_pi_identities(self.proc)
+
+    def test_current_native_worker_marker_excludes_inherited_terminal(self):
+        self.process(31, 20, 'pi', env=b'PI_SUBAGENT_PARENT_SESSION=parent.jsonl\0')
+        self.assertFalse(agents.konsole_agent(31, self.proc))
+
+    def test_both_machines_sum_without_pid_or_session_identity_collisions(self):
+        with self.remote_state([{'id': 'main', 'state': 'working'}, self.remote_row(), self.remote_row('waiting', 'waiting_for_you')]) as run:
+            self.assertEqual(agents.vps_counts(), {'working': 1, 'idle': 1})
+            self.assertIn('--auto-start=no', run.call_args.args[0])
+        with patch.object(agents, 'agent_sources', return_value={'dashboard_origin': 'laptop', 'include_vps': True}), patch.object(agents, 'pi_sessions', return_value=[self.session()]), patch.object(agents, 'vps_counts', return_value={'working': 2, 'idle': 3}):
+            result = agents.snapshot(self.proc)
+            self.assertEqual((result['working'], result['idle']), (3, 3))
+            self.assertEqual(result['source_counts'], {'local': {'working': 1, 'idle': 0}, 'vps': {'working': 2, 'idle': 3}})
+
+    def test_failed_vps_lookup_preserves_local_counts_and_visible_error(self):
+        with patch.object(agents, 'agent_sources', return_value={'dashboard_origin': 'laptop', 'include_vps': True}), patch.object(agents, 'pi_sessions', return_value=[self.session()]), patch.object(agents, 'vps_counts', side_effect=ValueError('remote unavailable')):
+            result = agents.snapshot(self.proc)
+            self.assertEqual((result['working'], result['idle']), (1, 0))
+            self.assertIn('VPS: remote unavailable', result['error'])
+            self.assertNotIn('source_counts', result)
+
+    def test_failed_local_lookup_preserves_verified_vps_counts(self):
+        with patch.object(agents, 'agent_sources', return_value={'dashboard_origin': 'laptop', 'include_vps': True}), patch.object(agents, 'pi_sessions', side_effect=OSError('local unavailable')), patch.object(agents, 'vps_counts', return_value={'working': 2, 'idle': 3}):
+            result = agents.snapshot(self.proc)
+            self.assertEqual((result['working'], result['idle']), (2, 3))
+            self.assertIsNone(result['source_counts']['local'])
+            self.assertIn('Agent counts incomplete: local unavailable', result['error'])
+
+    def test_unverified_duplicate_unknown_or_failed_remote_inventory_is_not_idle(self):
+        row = self.remote_row()
+        for rows, error in [([row, row], None), ([{**row, 'state': 'unknown'}], None),
+                            ([{**row, 'provenance': {}}], None), ([row], 'offline')]:
+            with self.subTest(rows=rows, error=error), self.remote_state(rows, error):
+                with self.assertRaises(ValueError):agents.vps_counts()
 
 
 if __name__ == "__main__":

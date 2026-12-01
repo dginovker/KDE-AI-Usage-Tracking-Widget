@@ -75,6 +75,7 @@ class AccountSelectionTests(unittest.TestCase):
             data = snapshot.claude(self.root, 'a@example.com')
             self.assertTrue(data['available'])
             self.assertEqual(data['account'], 'a@example.com')
+            self.assertEqual(data['current']['used'], 20)
             self.assertTrue(http.call_args_list[0].args[0].endswith('/profile'))
             http.reset_mock()
             http.side_effect = [{'account': {'email': 'wrong@example.com'}}]
@@ -95,6 +96,22 @@ class AccountSelectionTests(unittest.TestCase):
         self.assertIn('signed in as wrong@example.com', data['error'])
         self.assertEqual(http.call_count, 3)
         self.assertTrue(http.call_args.args[0].endswith('/profile'))
+
+    def test_claude_expired_refresh_token_requires_sign_in_without_request(self):
+        stale = int(time.time() * 1000) - 60000
+        snapshot.save(self.root / '.credentials.json', {'claudeAiOauth': {'accessToken': 'old', 'refreshToken': 'old', 'expiresAt': stale, 'refreshTokenExpiresAt': stale, 'scopes': []}})
+        with patch.object(snapshot, 'http') as http:
+            data = snapshot.claude(self.root, 'a@example.com')
+        http.assert_not_called()
+        self.assertIn('Claude: sign in required: refresh token expired today', data['error'])
+
+    def test_claude_unwritable_credentials_do_not_spend_refresh_token(self):
+        stale = int(time.time() * 1000) - 60000
+        snapshot.save(self.root / '.credentials.json', {'claudeAiOauth': {'accessToken': 'old', 'refreshToken': 'old', 'expiresAt': stale, 'scopes': []}})
+        with patch.object(snapshot, 'http') as http, patch.object(snapshot, 'save', side_effect=OSError(28, 'No space left on device')):
+            data = snapshot.claude(self.root, 'a@example.com')
+        http.assert_not_called()
+        self.assertIn('credentials not writable, refresh skipped to keep login', data['error'])
 
     def test_codex_uses_selected_home_and_checks_account_before_limits(self):
         binary = self.root / 'codex'
@@ -178,9 +195,12 @@ let loading = false, snapshot = {claude: {accounts: ['a@example.com', 'b@example
 let activeSource = '', requestedAccounts = '', refreshStarted = 0, clock = 0;
 const providers = ['claude', 'codex'], helperPath = '/tmp/widget.py', calls = [];
 const executable = {connectSource: value => calls.push(value)};
+let piAccount = 'a@example.com', piSource = '';
+const piCalls = [], piExecutable = {connectSource: value => piCalls.push(value)};
 function provider(name) { return snapshot[name] || {}; }
 ''' + functions + '''
 selectAccount('claude', 'b@example.com');
+assert.match(piCalls[0], /pi-anthropic-account" use 'b@example.com' # /);
 assert.equal(Plasmoid.configuration.claudeAccount, 'b@example.com');
 assert.equal(Plasmoid.configuration.codexAccount, 'c@example.com');
 assert.equal(snapshot.claude.weekly, undefined);
@@ -212,6 +232,8 @@ let snapshot = {claude: {accounts: ['a@example.com', 'b@example.com'], weekly: {
     codex: {accounts: ['c@example.com', 'd@example.com'], weekly: {used: 80}}};
 const providers = ['claude', 'codex'], helperPath = '/tmp/widget.py', calls = [];
 const executable = {connectSource: source => calls.push(source)};
+let piAccount = '', piSource = '';
+const piExecutable = {connectSource() {}};
 const Qt = {formatTime: () => '17:00'};
 function i18n(text) { return text; }
 function provider(name) { return snapshot[name] || {}; }

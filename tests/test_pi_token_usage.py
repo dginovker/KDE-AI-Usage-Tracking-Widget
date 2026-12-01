@@ -104,6 +104,14 @@ class PiTokenUsageTests(unittest.TestCase):
         self.assertEqual((values['write5'], values['write1h']), (40, 60))
         self.assertAlmostEqual(snapshot.model_cost('claude', 'claude-opus-5-5', values), 0.00668)
 
+    def test_claude_haiku_55_long_prompts_use_the_5x_tier(self):
+        message = lambda id, read: {'type': 'assistant', 'timestamp': self.stamp, 'message': {'id': id, 'model': 'claude-haiku-5-5', 'usage': {'input_tokens': 1000, 'output_tokens': 1000, 'cache_read_input_tokens': read, 'cache_creation_input_tokens': 0}}}
+        self.write_lines(self.claude / 'projects' / 'haiku.jsonl', [message('short', 99000), message('long', 100000)])
+        result = self.scan(); data = result['claude']['24h']
+        self.assertEqual((data['claude-haiku-5-5']['tokens'], data['claude-haiku-5-5 (>100k)']['tokens']), (101000, 102000))
+        self.assertEqual(self.row(result, 'claude')['error'], '')
+        self.assertAlmostEqual(snapshot.model_cost('claude', 'claude-haiku-5-5 (>100k)', data['claude-haiku-5-5 (>100k)']), 0.008)
+
     def test_codex_import_registry_excludes_replayed_claude_and_invalidates_cached_file(self):
         imported_id = '01234567-89ab-cdef-0123-456789abcdef'
         path = self.codex / 'sessions' / f'rollout-2026-10-07T12-01-24-{imported_id}.jsonl'

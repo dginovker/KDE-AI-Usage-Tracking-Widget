@@ -28,7 +28,7 @@ class ErrorReportingTests(unittest.TestCase):
 const assert = require('node:assert/strict');
 const snapshot = {{errors: ['Old Codex timeout', 'Claude DNS failure', 'Grok DNS failure']}};
 const providers = ['codex'];
-let lastError = '', agentsError = 'Agent counts unavailable';
+let lastError = '', agentsError = 'Agent counts unavailable'; let piError = '';
 let pricingError = 'Codex pricing missing';
 function cost(name) {{ return {{error: pricingError}}; }}
 const Qt = {{formatTime: () => '22:00'}};

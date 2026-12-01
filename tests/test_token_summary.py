@@ -96,7 +96,7 @@ const assert = require('node:assert/strict');
 const snapshot = {{tokens: {json.dumps(data)}, errors: ['Quota lookup failed']}};
 const providers = ['codex'];
 let apiWindow = '24h';
-const lastError = '', agentsError = '';
+const lastError = '', agentsError = ''; const piError = '';
 {errors}
 {cost}
 assert.ok(errors().startsWith('Quota lookup failed'));
